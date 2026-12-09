@@ -1,0 +1,57 @@
+# Dev stack for the "Postgres for ML" demo: one database, five extensions.
+#   docker compose -f docker-compose.dev.yml up --build
+# Then open http://localhost:8095
+#
+# db        postgres:16-alpine + pgvector, PostGIS, TimescaleDB, PL/Python
+#           (NumPy, SciPy, scikit-learn), built from ./db/Dockerfile
+# embedder  text-embedding service (fastembed, bge-small) that the
+#           PL/Python function embed() calls over HTTP
+# app       FastAPI + a single-page UI: one tab per extension, editable SQL
+
+services:
+  db:
+    build: ./db
+    image: for_ml-db
+    environment:
+      POSTGRES_USER: demo
+      POSTGRES_PASSWORD: demo
+      POSTGRES_DB: mldemo
+      # read by the PL/Python function embed() inside the database
+      EMBEDDER_URL: http://embedder:8000
+    ports:
+      - "127.0.0.1:5435:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U demo -d mldemo"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  embedder:
+    build: ./embedder
+    volumes:
+      - models:/models          # the model is downloaded once, on first start
+    ports:
+      - "127.0.0.1:8001:8000"
+
+  app:
+    build: ./app
+    command: uvicorn main:app --host 0.0.0.0 --port 8000 --reload --no-access-log
+    volumes:
+      - ./app:/app
+    environment:
+      PG_DSN: postgresql://demo:demo@db:5432/mldemo
+      EMBEDDER_URL: http://embedder:8000
+    # bound to localhost only: the app runs any SQL it is sent
+    ports:
+      - "127.0.0.1:8095:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+      embedder:
+        condition: service_started
+
+volumes:
+  pgdata:
+  models:

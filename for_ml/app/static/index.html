@@ -1,0 +1,606 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Postgres for ML: one server, five extensions</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0d1117; --panel: #161b22; --panel-2: #1c232d; --border: #2a323d;
+    --text: #e6edf3; --muted: #8b96a5; --faint: #5b6573;
+    --accent: #338ced; --bad: #eb6263;
+    /* categorical slots (dark-mode steps of a CVD-validated palette); fixed order */
+    --s1: #338ced; --s2: #e76624; --s3: #00a888; --s4: #d28e05; --s5: #e24d8b;
+    --grid: #232a34;
+    --radius: 10px;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif; }
+  .wrap { max-width: 1280px; margin: 0 auto; padding: 24px 20px 60px; }
+  h1 { font-size: 24px; margin: 0; letter-spacing: -0.01em; }
+  .sub { color: var(--muted); margin: 2px 0 14px; }
+  code { font-family: var(--mono); font-size: 12.5px; background: var(--panel-2); padding: 1px 5px; border-radius: 4px; }
+  pre { font-family: var(--mono); font-size: 12.5px; background: var(--bg); border: 1px solid var(--border);
+        border-radius: 8px; padding: 10px 12px; overflow-x: auto; margin: 8px 0 0; }
+
+  /* status chips */
+  .status { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 18px; }
+  .chip { font-size: 12px; color: var(--muted); background: var(--panel); border: 1px solid var(--border);
+          border-radius: 999px; padding: 2px 10px; font-family: var(--mono); }
+  .chip b { color: var(--text); font-weight: 600; }
+  .chip.warn { color: #f2c36b; border-color: #5c4a22; }
+  .chip.bad { color: var(--bad); border-color: #5c2a2a; }
+
+  /* tabs */
+  .tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--border); overflow-x: auto; }
+  .tab { background: none; border: 0; color: var(--muted); padding: 10px 16px 9px; cursor: pointer;
+         font: inherit; border-bottom: 2px solid transparent; text-align: left; white-space: nowrap; }
+  .tab:hover { color: var(--text); }
+  .tab.active { color: var(--text); border-bottom-color: var(--accent); }
+  .tab .t { font-weight: 600; display: block; }
+  .tab .s { font-size: 12px; }
+
+  .intro { color: var(--muted); max-width: 920px; margin: 16px 0 18px; }
+  .intro p { margin: 0 0 8px; }
+  .intro b { color: var(--text); font-weight: 600; }
+
+  /* layout: example list + workspace */
+  .layout { display: grid; grid-template-columns: 230px minmax(0, 1fr); gap: 18px; align-items: start; }
+  @media (max-width: 860px) { .layout { grid-template-columns: 1fr; } }
+  .exlist { display: flex; flex-direction: column; gap: 2px; position: sticky; top: 12px; }
+  .exbtn { background: none; border: 1px solid transparent; color: var(--muted); text-align: left;
+           padding: 7px 10px; border-radius: 8px; cursor: pointer; font: inherit; }
+  .exbtn:hover { color: var(--text); background: var(--panel); }
+  .exbtn.active { color: var(--text); background: var(--panel); border-color: var(--border); }
+  .exbtn .n { color: var(--faint); font-family: var(--mono); font-size: 12px; margin-right: 6px; }
+
+  .panel { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 16px 18px; }
+  .ex-title { font-size: 17px; font-weight: 600; margin: 0 0 2px; }
+  .blurb { color: var(--muted); margin: 0 0 14px; }
+
+  .params { display: flex; flex-wrap: wrap; gap: 10px 14px; margin-bottom: 12px; align-items: end; }
+  .param label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+  .param input[type=text], .param input[type=number], .param select {
+    background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px;
+    padding: 6px 9px; font: 13px var(--mono); }
+  .param input[type=text] { width: 380px; max-width: 70vw; }
+  .param input[type=number] { width: 120px; }
+  .param.bool label { display: flex; gap: 6px; align-items: center; color: var(--text); font-size: 13px;
+                      margin: 0; padding: 6px 0; cursor: pointer; }
+
+  .editor-wrap { position: relative; }
+  textarea.sql { width: 100%; min-height: 120px; resize: vertical; background: var(--bg); color: var(--text);
+                 border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; tab-size: 4;
+                 font: 13px/1.55 var(--mono); }
+  textarea.sql:focus, .param input:focus, .param select:focus { outline: 1px solid var(--accent); border-color: var(--accent); }
+  .bar { display: flex; gap: 10px; align-items: center; margin-top: 10px; flex-wrap: wrap; }
+  .run { background: var(--accent); color: #04172e; border: 0; border-radius: 8px; padding: 8px 18px;
+         font: 600 14px inherit; font-family: inherit; cursor: pointer; }
+  .run:disabled { opacity: .6; cursor: wait; }
+  .ghost { background: none; color: var(--muted); border: 1px solid var(--border); border-radius: 8px;
+           padding: 7px 12px; font: inherit; cursor: pointer; }
+  .ghost:hover { color: var(--text); }
+  .kbd { color: var(--faint); font-size: 12px; }
+  .meta { color: var(--muted); font-size: 12.5px; font-family: var(--mono); margin-left: auto; }
+  .error { white-space: pre-wrap; color: #ffb4b4; background: #2a1316; border: 1px solid #5c2a2a;
+           border-radius: 8px; padding: 10px 12px; margin-top: 12px; font: 12.5px var(--mono); }
+
+  /* results */
+  .viz { margin-top: 14px; position: relative; }
+  .viz > svg { display: block; width: 100%; overflow: visible; }
+  .viz .axis text { fill: var(--muted); font-size: 11px; }
+  .viz .axis line, .viz .axis path { stroke: var(--grid); }
+  .viz .lbl { fill: var(--text); font-size: 12px; }
+  .viz .val { fill: var(--muted); font-size: 11.5px; font-family: var(--mono); }
+  .map { height: 440px; border-radius: 8px; border: 1px solid var(--border); background: #0b0f14; }
+  .legend { display: flex; gap: 14px; flex-wrap: wrap; color: var(--muted); font-size: 12px; margin: 0 0 6px; }
+  .legend i { display: inline-block; width: 14px; height: 4px; border-radius: 2px; vertical-align: middle; margin-right: 6px; }
+  .legend i.dot { width: 9px; height: 9px; border-radius: 50%; }
+  .hint { color: var(--faint); font-size: 12px; margin-top: 6px; }
+
+  .table-wrap { margin-top: 14px; max-height: 420px; overflow: auto; border: 1px solid var(--border); border-radius: 8px; }
+  table { border-collapse: collapse; width: 100%; font-size: 12.5px; }
+  th, td { padding: 6px 10px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
+  th { position: sticky; top: 0; background: var(--panel-2); color: var(--muted); font-weight: 600; z-index: 1; }
+  td { font-family: var(--mono); }
+  td.num { text-align: right; font-variant-numeric: tabular-nums; }
+  td.null { color: var(--faint); }
+  td pre { margin: 0; max-height: 220px; overflow: auto; padding: 6px 8px; }
+  td.clip { max-width: 360px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
+  tr:hover td { background: #1a212b; }
+  .rowcount { color: var(--faint); font-size: 12px; margin-top: 6px; }
+
+  .tip { position: fixed; pointer-events: none; background: #0b0f14; border: 1px solid var(--border);
+         border-radius: 8px; padding: 7px 10px; font-size: 12px; color: var(--text); z-index: 1000;
+         box-shadow: 0 4px 18px rgba(0,0,0,.45); display: none; max-width: 320px; }
+  .tip .k { color: var(--muted); }
+  .tip .sw { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; }
+
+  /* leaflet, dark */
+  .leaflet-container { font: inherit; background: #0b0f14; }
+  .dark-tiles { filter: invert(1) hue-rotate(180deg) brightness(0.85) contrast(0.9) saturate(0.4); }
+  .leaflet-control-attribution { background: rgba(11,15,20,.8) !important; color: var(--muted); }
+  .leaflet-control-attribution a { color: var(--muted); }
+  .leaflet-tooltip { background: #0b0f14; color: var(--text); border: 1px solid var(--border); box-shadow: none; }
+  .leaflet-tooltip-top:before { border-top-color: var(--border); }
+  .leaflet-tooltip.poly-label { font-size: 11px; padding: 0 5px; background: rgba(11,15,20,.75); border: 0; }
+  .cluster-pin { display: flex; align-items: center; justify-content: center; border-radius: 50%;
+                 color: #fff; font: 700 11px var(--mono); border: 2px solid #0b0f14; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Postgres for ML</h1>
+  <p class="sub">One <code>postgres:16-alpine</code> server, extended with new types, functions and index methods. Every example below is plain SQL: edit it and press Run.</p>
+  <div class="status" id="status"><span class="chip">connecting…</span></div>
+
+  <nav class="tabs" id="tabs"></nav>
+  <div class="intro" id="intro"></div>
+  <div class="layout">
+    <div class="exlist" id="exlist"></div>
+    <div class="panel" id="work"></div>
+  </div>
+</div>
+<div class="tip" id="tip"></div>
+
+<script>
+const SLOTS = ["--s1", "--s2", "--s3", "--s4", "--s5"].map(v =>
+  getComputedStyle(document.documentElement).getPropertyValue(v).trim());
+const FAINT = "#5b6573", BAD = "#eb6263";
+
+let TABS = [];
+const edits = {};            // per-example edited sql + params, kept while you browse
+let current = { tab: null, ex: null };
+let mapInstance = null;
+
+const $ = (sel, el = document) => el.querySelector(sel);
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+
+// ------------------------------------------------------------------ status
+async function pollStatus() {
+  try {
+    const s = await (await fetch("/api/status")).json();
+    const chips = [`<span class="chip">PostgreSQL <b>${esc(s.server)}</b></span>`];
+    for (const e of s.extensions) chips.push(`<span class="chip">${esc(e.name)} <b>${esc(e.version)}</b></span>`);
+    if (s.setup === "failed") chips.push(`<span class="chip bad">setup failed: ${esc(s.error)}</span>`);
+    else if (s.setup !== "ready") chips.push(`<span class="chip warn">setting up…</span>`);
+    if (s.embeddings !== "ready") chips.push(`<span class="chip warn">embeddings: ${esc(s.embeddings)}</span>`);
+    $("#status").innerHTML = chips.join("");
+    if (s.setup === "ready" && s.embeddings === "ready") return;
+  } catch { $("#status").innerHTML = `<span class="chip bad">api unreachable</span>`; }
+  setTimeout(pollStatus, 2500);
+}
+
+// ------------------------------------------------------------- navigation
+function render() {
+  const tab = TABS.find(t => t.id === current.tab) || TABS[0];
+  const ex = tab.examples.find(e => e.id === current.ex) || tab.examples[0];
+  current = { tab: tab.id, ex: ex.id };
+  history.replaceState(null, "", `#${tab.id}/${ex.id}`);
+
+  $("#tabs").innerHTML = TABS.map(t =>
+    `<button class="tab ${t.id === tab.id ? "active" : ""}" data-tab="${t.id}">
+       <span class="t">${esc(t.title)}</span><span class="s">${esc(t.subtitle)}</span></button>`).join("");
+  $("#intro").innerHTML = tab.intro;
+  $("#exlist").innerHTML = tab.examples.map((e, i) =>
+    `<button class="exbtn ${e.id === ex.id ? "active" : ""}" data-ex="${e.id}"><span class="n">${i + 1}</span>${esc(e.title)}</button>`).join("");
+  renderWork(tab, ex);
+}
+
+document.addEventListener("click", ev => {
+  const t = ev.target.closest("[data-tab]");
+  if (t) { current = { tab: t.dataset.tab, ex: null }; render(); return; }
+  const e = ev.target.closest("[data-ex]");
+  if (e) { current.ex = e.dataset.ex; render(); }
+});
+
+function key(tab, ex) { return `${tab.id}/${ex.id}`; }
+function getEdit(tab, ex) {
+  const k = key(tab, ex);
+  if (!edits[k]) edits[k] = { sql: ex.sql, params: Object.fromEntries(ex.params.map(p => [p.name, p.value])), result: null };
+  return edits[k];
+}
+
+// --------------------------------------------------------------- workspace
+function renderWork(tab, ex) {
+  const st = getEdit(tab, ex);
+  const params = ex.params.map(p => {
+    const v = st.params[p.name];
+    if (p.type === "bool")
+      return `<div class="param bool"><label><input type="checkbox" data-p="${p.name}" ${v ? "checked" : ""}> ${esc(p.label)}</label></div>`;
+    if (p.type === "select")
+      return `<div class="param"><label>${esc(p.label)} <code>:${p.name}</code></label><select data-p="${p.name}">${
+        p.options.map(o => `<option value="${esc(o.value)}" ${String(o.value) === String(v) ? "selected" : ""}>${esc(o.label)}</option>`).join("")}</select></div>`;
+    const type = p.type === "text" ? "text" : "number";
+    const step = p.type === "int" ? "1" : "any";
+    return `<div class="param"><label>${esc(p.label)} <code>:${p.name}</code></label><input type="${type}" step="${step}" data-p="${p.name}" value="${esc(v)}"></div>`;
+  }).join("");
+
+  $("#work").innerHTML = `
+    <h2 class="ex-title">${esc(ex.title)}</h2>
+    <p class="blurb">${ex.blurb}</p>
+    ${params ? `<div class="params">${params}</div>` : ""}
+    <div class="editor-wrap"><textarea class="sql" spellcheck="false">${esc(st.sql)}</textarea></div>
+    <div class="bar">
+      <button class="run">Run</button>
+      <button class="ghost" data-reset>Reset SQL</button>
+      <span class="kbd">⌘/Ctrl + Enter</span>
+      <span class="meta" id="meta"></span>
+    </div>
+    <div id="out"></div>`;
+
+  const ta = $("textarea.sql");
+  const fit = () => { ta.style.height = "auto"; ta.style.height = Math.min(ta.scrollHeight + 4, 560) + "px"; };
+  fit();
+  ta.addEventListener("input", () => { st.sql = ta.value; fit(); });
+  ta.addEventListener("keydown", e => {
+    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") { e.preventDefault(); run(tab, ex); }
+    if (e.key === "Tab") { e.preventDefault(); ta.setRangeText("    ", ta.selectionStart, ta.selectionEnd, "end"); st.sql = ta.value; }
+  });
+  $("#work").querySelectorAll("[data-p]").forEach(inp => {
+    const p = ex.params.find(q => q.name === inp.dataset.p);
+    const read = () => {
+      if (p.type === "bool") return inp.checked;
+      if (p.type === "int") return parseInt(inp.value, 10);
+      if (p.type === "number") return parseFloat(inp.value);
+      if (p.type === "select") return typeof p.value === "number" ? Number(inp.value) : inp.value;
+      return inp.value;
+    };
+    inp.addEventListener("change", () => { st.params[p.name] = read(); run(tab, ex); });
+    if (p.type === "text") inp.addEventListener("keydown", e => { if (e.key === "Enter") { st.params[p.name] = read(); run(tab, ex); } });
+  });
+  $(".run").addEventListener("click", () => run(tab, ex));
+  $("[data-reset]").addEventListener("click", () => { st.sql = ex.sql; ta.value = ex.sql; fit(); });
+
+  if (st.result) showResult(ex, st, st.result);
+  else if (ex.autorun !== false) run(tab, ex);
+  else $("#out").innerHTML = `<p class="hint">This example changes data, so it doesn't run on open. Press Run.</p>`;
+}
+
+async function run(tab, ex) {
+  const st = getEdit(tab, ex);
+  const btn = $(".run"); btn.disabled = true; btn.textContent = "Running…";
+  $("#meta").textContent = "";
+  let result;
+  try {
+    const r = await fetch("/api/run", { method: "POST", headers: { "Content-Type": "application/json" },
+                                        body: JSON.stringify({ sql: st.sql, params: st.params }) });
+    const body = await r.json();
+    result = r.ok ? body : { error: typeof body.detail === "string" ? body.detail : JSON.stringify(body.detail, null, 2) };
+  } catch (e) { result = { error: String(e) }; }
+  st.result = result;
+  if (current.tab === tab.id && current.ex === ex.id) { showResult(ex, st, result); btn.disabled = false; btn.textContent = "Run"; }
+}
+
+function showResult(ex, st, res) {
+  if (mapInstance) { mapInstance.remove(); mapInstance = null; }
+  const out = $("#out");
+  if (res.error) { $("#meta").textContent = ""; out.innerHTML = `<div class="error">${esc(res.error)}</div>`; return; }
+  $("#meta").textContent = `${res.rows.length.toLocaleString()} row${res.rows.length === 1 ? "" : "s"}${res.truncated ? "+" : ""} · ${res.ms} ms`;
+  out.innerHTML = `<div class="viz" id="viz"></div><div class="table-wrap">${table(res)}</div>` +
+    (res.rows.length > 200 ? `<div class="rowcount">Table shows the first 200 of ${res.rows.length.toLocaleString()} rows.</div>` : "");
+  const v = ex.viz;
+  if (!v || !res.rows.length) { $("#viz").remove(); return; }
+  const rows = res.rows.map(r => Object.fromEntries(res.columns.map((c, i) => [c, r[i]])));
+  const missing = [v.x, v.label, v.value, v.lon, v.lat, v.geojson, ...(v.y ? [].concat(v.y) : [])]
+    .filter(c => c && !res.columns.includes(c));
+  if (missing.length) { $("#viz").innerHTML = `<p class="hint">Chart needs column(s) ${missing.map(esc).join(", ")}. Showing the table only.</p>`; return; }
+  try {
+    ({ bars, line, scatter, map: drawMap })[v.type]($("#viz"), rows, v, st);
+  } catch (e) { $("#viz").innerHTML = `<p class="hint">Could not draw chart: ${esc(e.message)}</p>`; }
+}
+
+// ------------------------------------------------------------------- table
+const ISO = /^\d{4}-\d\d-\d\dT\d\d:\d\d/;
+function fmt(v) {
+  if (typeof v === "number") {
+    if (Number.isInteger(v)) return v.toLocaleString();
+    const a = Math.abs(v);
+    return v.toLocaleString(undefined, { maximumFractionDigits: a >= 1000 ? 0 : 4 });
+  }
+  if (typeof v === "string" && ISO.test(v)) {   // timestamps in the viewer's local time
+    const d = new Date(v), p = n => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  }
+  if (typeof v === "boolean") return v ? "true" : "false";
+  if (v && typeof v === "object") return JSON.stringify(v);
+  return String(v);
+}
+function table(res) {
+  const head = res.columns.map(c => `<th>${esc(c)}</th>`).join("");
+  const body = res.rows.slice(0, 200).map(r => "<tr>" + r.map((v, i) => {
+    if (v === null) return `<td class="null">null</td>`;
+    if (typeof v === "number") return `<td class="num">${esc(fmt(v))}</td>`;
+    const s = fmt(v);
+    if (res.columns[i] === "geojson") return `<td class="clip" title="${esc(s)}">${esc(s)}</td>`;
+    if (s.includes("\n")) return `<td><pre>${esc(s.replace(/^\n/, ""))}</pre></td>`;
+    return `<td>${esc(s)}</td>`;
+  }).join("") + "</tr>").join("");
+  return `<table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`;
+}
+
+// ---------------------------------------------------------------- tooltip
+const tip = $("#tip");
+function showTip(ev, html) {
+  tip.innerHTML = html; tip.style.display = "block";
+  const w = tip.offsetWidth, h = tip.offsetHeight;
+  let x = ev.clientX + 14, y = ev.clientY + 14;
+  if (x + w > innerWidth - 8) x = ev.clientX - w - 14;
+  if (y + h > innerHeight - 8) y = ev.clientY - h - 14;
+  tip.style.left = x + "px"; tip.style.top = y + "px";
+}
+const hideTip = () => { tip.style.display = "none"; };
+
+// -------------------------------------------------------------- svg utils
+const NS = "http://www.w3.org/2000/svg";
+function el(name, attrs = {}, parent) {
+  const n = document.createElementNS(NS, name);
+  for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
+  if (parent) parent.appendChild(n);
+  return n;
+}
+function niceTicks(lo, hi, count = 5) {
+  if (lo === hi) { lo -= 1; hi += 1; }
+  const span = hi - lo, step0 = span / count, mag = 10 ** Math.floor(Math.log10(step0));
+  const step = [1, 2, 2.5, 5, 10].map(m => m * mag).find(s => span / s <= count) || mag * 10;
+  const ticks = [];  // domain is widened to whole steps so every point fits inside
+  for (let t = Math.floor(lo / step) * step; t < hi + step - step * 1e-9; t += step) ticks.push(+t.toFixed(10));
+  if (ticks.at(-1) < hi) ticks.push(+(ticks.at(-1) + step).toFixed(10));
+  return ticks;
+}
+function shortNum(v) {
+  const a = Math.abs(v);
+  if (a >= 1e6) return (v / 1e6).toFixed(a >= 1e7 ? 0 : 1) + "M";
+  if (a >= 1e4) return (v / 1e3).toFixed(0) + "k";
+  return +v.toFixed(3) + "";
+}
+function legend(container, items, kind = "line") {
+  if (items.length < 2) return;
+  const d = document.createElement("div"); d.className = "legend";
+  d.innerHTML = items.map(([name, color]) => `<span><i class="${kind === "dot" ? "dot" : ""}" style="background:${color}"></i>${esc(name)}</span>`).join("");
+  container.appendChild(d);
+}
+
+// ------------------------------------------------------------------- bars
+function bars(container, rows, v) {
+  const W = container.clientWidth, rowH = 26, labelW = Math.min(220, W * 0.34), valW = 64;
+  const H = rows.length * rowH + 4;
+  const vals = rows.map(r => Number(r[v.value]) || 0);
+  const max = Math.max(...vals, 0) || 1;
+  const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, height: H }, container);
+  const x = d => (Math.max(d, 0) / max) * (W - labelW - valW);
+  rows.forEach((r, i) => {
+    const y = i * rowH + 3, val = vals[i], label = String(r[v.label]);
+    const t = el("text", { x: labelW - 10, y: y + rowH / 2 + 1, "text-anchor": "end", "dominant-baseline": "middle", class: "lbl" }, svg);
+    t.textContent = label.length > 30 ? label.slice(0, 29) + "…" : label;
+    el("rect", { x: labelW, y: y + 4, width: Math.max(x(val), 2), height: rowH - 10, rx: 3, fill: SLOTS[0] }, svg);
+    const vt = el("text", { x: labelW + x(val) + 6, y: y + rowH / 2 + 1, "dominant-baseline": "middle", class: "val" }, svg);
+    vt.textContent = fmt(val);
+    const hit = el("rect", { x: 0, y, width: W, height: rowH, fill: "transparent" }, svg);
+    hit.addEventListener("mousemove", ev => showTip(ev, `<b>${esc(label)}</b><br><span class="k">${esc(v.value)}</span> ${esc(fmt(val))}`));
+    hit.addEventListener("mouseleave", hideTip);
+  });
+}
+
+// ------------------------------------------------------------------- line
+function line(container, rows, v) {
+  const isTime = typeof rows[0][v.x] === "string" && ISO.test(rows[0][v.x]);
+  const X = r => isTime ? Date.parse(r[v.x]) : Number(r[v.x]);
+  // build series: either one per y column, or split a single y by a series column
+  let series;
+  if (v.series) {
+    const names = [...new Set(rows.map(r => r[v.series]))];
+    series = names.map(n => ({ name: n, pts: rows.filter(r => r[v.series] === n).map(r => [X(r), r[v.y[0]]]) }));
+  } else {
+    series = v.y.map(c => ({ name: c, pts: rows.map(r => [X(r), r[c]]) }));
+  }
+  series.forEach((s, i) => { s.color = SLOTS[i % SLOTS.length]; s.pts.sort((a, b) => a[0] - b[0]); });
+  const dots = v.dots ? rows.filter(r => r[v.dots] !== null).map(r => ({ x: X(r), y: r[v.y[0]], r })) : [];
+
+  legend(container, series.map(s => [s.name, s.color]).concat(dots.length ? [[`${v.dots} (flagged)`, BAD]] : []));
+  const W = container.clientWidth, H = 300, m = { l: 48, r: 14, t: 10, b: 26 };
+  const xs = series.flatMap(s => s.pts.map(p => p[0]));
+  const ys = series.flatMap(s => s.pts.map(p => p[1])).filter(y => y !== null && y !== undefined);
+  const x0 = Math.min(...xs), x1 = Math.max(...xs);
+  const yt = niceTicks(Math.min(...ys), Math.max(...ys));
+  const y0 = yt[0], y1 = yt[yt.length - 1];
+  const sx = x => m.l + ((x - x0) / (x1 - x0 || 1)) * (W - m.l - m.r);
+  const sy = y => H - m.b - ((y - y0) / (y1 - y0 || 1)) * (H - m.t - m.b);
+  const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, height: H }, container);
+
+  const ax = el("g", { class: "axis" }, svg);
+  for (const t of yt) {
+    el("line", { x1: m.l, x2: W - m.r, y1: sy(t), y2: sy(t) }, ax);
+    const tx = el("text", { x: m.l - 8, y: sy(t), "text-anchor": "end", "dominant-baseline": "middle" }, ax);
+    tx.textContent = shortNum(t) + (v.unit && t === yt[yt.length - 1] ? " " + v.unit : "");
+  }
+  let nx = Math.max(2, Math.floor((W - m.l - m.r) / (isTime && x1 - x0 <= 3 * 86400e3 ? 170 : 110)));
+  if (isTime && x1 - x0 > 3 * 86400e3) nx = Math.min(nx, Math.round((x1 - x0) / 86400e3));  // date-only labels: ≤ 1 per day
+  for (let i = 0; i <= nx; i++) {
+    const xv = x0 + (i / nx) * (x1 - x0);
+    const tx = el("text", { x: sx(xv), y: H - 6, "text-anchor": i === 0 ? "start" : i === nx ? "end" : "middle" }, ax);
+    tx.textContent = isTime ? timeLabel(xv, x1 - x0) : shortNum(xv);
+  }
+  for (const s of [...series].reverse()) {  // first series drawn last = on top
+    let d = "", pen = false;
+    for (const [x, y] of s.pts) {
+      if (y === null || y === undefined) { pen = false; continue; }
+      d += `${pen ? "L" : "M"}${sx(x).toFixed(1)},${sy(y).toFixed(1)}`; pen = true;
+    }
+    el("path", { d, fill: "none", stroke: s.color, "stroke-width": 2, "stroke-linejoin": "round" }, svg);
+  }
+  for (const p of dots)
+    el("circle", { cx: sx(p.x), cy: sy(p.y), r: 5, fill: BAD, stroke: "#161b22", "stroke-width": 2 }, svg);
+
+  // crosshair + tooltip
+  const cross = el("line", { y1: m.t, y2: H - m.b, stroke: FAINT, "stroke-dasharray": "3 3", visibility: "hidden" }, svg);
+  const ring = series.map(s => el("circle", { r: 4, fill: s.color, stroke: "#161b22", "stroke-width": 2, visibility: "hidden" }, svg));
+  const hit = el("rect", { x: m.l, y: m.t, width: W - m.l - m.r, height: H - m.t - m.b, fill: "transparent" }, svg);
+  hit.addEventListener("mousemove", ev => {
+    const box = svg.getBoundingClientRect();
+    const xv = x0 + ((ev.clientX - box.left) * (W / box.width) - m.l) / (W - m.l - m.r) * (x1 - x0);
+    let lines = [], cx = null;
+    series.forEach((s, i) => {
+      let best = null;
+      for (const p of s.pts) if (!best || Math.abs(p[0] - xv) < Math.abs(best[0] - xv)) best = p;
+      if (!best || best[1] === null || best[1] === undefined) { ring[i].setAttribute("visibility", "hidden"); lines.push([s, null]); return; }
+      cx = cx ?? best[0];
+      ring[i].setAttribute("cx", sx(best[0])); ring[i].setAttribute("cy", sy(best[1])); ring[i].setAttribute("visibility", "visible");
+      lines.push([s, best[1]]);
+    });
+    if (cx === null) return;
+    cross.setAttribute("x1", sx(cx)); cross.setAttribute("x2", sx(cx)); cross.setAttribute("visibility", "visible");
+    const flagged = dots.find(p => p.x === cx);
+    showTip(ev, `<b>${esc(isTime ? new Date(cx).toLocaleString() : fmt(cx))}</b><br>` +
+      lines.map(([s, y]) => `<span class="sw" style="background:${s.color}"></span>${esc(s.name)} <b>${y === null ? "no data" : esc(fmt(y))}</b>`).join("<br>") +
+      (flagged ? `<br><span class="sw" style="background:${BAD}"></span>${esc(v.dots)} <b>${esc(fmt(flagged.r[v.dots]))}</b>` : ""));
+  });
+  hit.addEventListener("mouseleave", () => { hideTip(); cross.setAttribute("visibility", "hidden"); ring.forEach(r => r.setAttribute("visibility", "hidden")); });
+}
+function timeLabel(t, span) {
+  const d = new Date(t);
+  if (span > 3 * 86400e3) return d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  return d.toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+}
+
+// ---------------------------------------------------------------- scatter
+function scatter(container, rows, v) {
+  const cats = v.color ? [...new Set(rows.map(r => r[v.color]))] : [null];
+  const color = c => SLOTS[cats.indexOf(c) % SLOTS.length];
+  legend(container, v.color ? cats.map(c => [c, color(c)]) : [], "dot");
+  const W = container.clientWidth, H = 340, m = { l: 54, r: 14, t: 10, b: 30 };
+  const pts = rows.map(r => ({ x: Number(r[v.x]), y: Number(r[v.y]), c: v.color ? r[v.color] : null, r }));
+  let xmin = Math.min(...pts.map(p => p.x)), xmax = Math.max(...pts.map(p => p.x));
+  let ymin = Math.min(...pts.map(p => p.y)), ymax = Math.max(...pts.map(p => p.y));
+  if (v.diagonal) { xmin = ymin = Math.min(xmin, ymin); xmax = ymax = Math.max(xmax, ymax); }
+  const xt = niceTicks(xmin, xmax), yt = niceTicks(ymin, ymax);
+  const [x0, x1, y0, y1] = [xt[0], xt.at(-1), yt[0], yt.at(-1)];
+  const sx = x => m.l + ((x - x0) / (x1 - x0 || 1)) * (W - m.l - m.r);
+  const sy = y => H - m.b - ((y - y0) / (y1 - y0 || 1)) * (H - m.t - m.b);
+  const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, height: H }, container);
+  const ax = el("g", { class: "axis" }, svg);
+  for (const t of yt) {
+    el("line", { x1: m.l, x2: W - m.r, y1: sy(t), y2: sy(t) }, ax);
+    el("text", { x: m.l - 8, y: sy(t), "text-anchor": "end", "dominant-baseline": "middle" }, ax).textContent = shortNum(t);
+  }
+  for (const t of xt) el("text", { x: sx(t), y: H - 10, "text-anchor": "middle" }, ax).textContent = shortNum(t);
+  el("text", { x: W - m.r, y: H - 10 - 14, "text-anchor": "end" }, ax).textContent = v.x + " →";
+  el("text", { x: m.l + 6, y: m.t + 10 }, ax).textContent = "↑ " + v.y;
+  if (v.diagonal) el("line", { x1: sx(x0), y1: sy(x0), x2: sx(x1), y2: sy(x1), stroke: FAINT, "stroke-dasharray": "5 4" }, svg)
+  const r = pts.length > 600 ? 3 : 4.5;
+  for (const p of pts)
+    el("circle", { cx: sx(p.x), cy: sy(p.y), r, fill: color(p.c), "fill-opacity": pts.length > 600 ? 0.6 : 0.85,
+                   stroke: "#161b22", "stroke-width": 1 }, svg);
+  const hit = el("rect", { x: m.l, y: m.t, width: W - m.l - m.r, height: H - m.t - m.b, fill: "transparent" }, svg);
+  const ring = el("circle", { r: r + 3, fill: "none", stroke: "#e6edf3", "stroke-width": 1.5, visibility: "hidden" }, svg);
+  hit.addEventListener("mousemove", ev => {
+    const box = svg.getBoundingClientRect(), k = W / box.width;
+    const mx = (ev.clientX - box.left) * k, my = (ev.clientY - box.top) * k;
+    let best = null, bd = 400;
+    for (const p of pts) { const d = (sx(p.x) - mx) ** 2 + (sy(p.y) - my) ** 2; if (d < bd) { bd = d; best = p; } }
+    if (!best) { hideTip(); ring.setAttribute("visibility", "hidden"); return; }
+    ring.setAttribute("cx", sx(best.x)); ring.setAttribute("cy", sy(best.y)); ring.setAttribute("visibility", "visible");
+    const title = v.label ? `<b>${esc(v.label)} ${esc(fmt(best.r[v.label]))}</b><br>` : "";
+    showTip(ev, title + `<span class="k">${esc(v.x)}</span> ${esc(fmt(best.x))}<br><span class="k">${esc(v.y)}</span> ${esc(fmt(best.y))}` +
+      (v.color ? `<br><span class="sw" style="background:${color(best.c)}"></span>${esc(best.c)}` : ""));
+  });
+  hit.addEventListener("mouseleave", () => { hideTip(); ring.setAttribute("visibility", "hidden"); });
+}
+
+// -------------------------------------------------------------------- map
+function drawMap(container, rows, v, st) {
+  const clickable = "lon" in st.params && "lat" in st.params;
+  const cats = v.color ? [...new Set(rows.map(r => r[v.color]))].sort((a, b) => a - b) : [];
+  if (cats.length) legend(container, cats.map(c => [`${v.color} ${c}`, SLOTS[cats.indexOf(c) % SLOTS.length]]), "dot");
+  const div = document.createElement("div"); div.className = "map"; container.appendChild(div);
+  if (clickable) { const h = document.createElement("div"); h.className = "hint"; h.textContent = "Click the map to move the search point."; container.appendChild(h); }
+  if (!window.L) { div.innerHTML = `<p class="hint" style="padding:12px">Leaflet (map library) could not load from the CDN.</p>`; return; }
+
+  // a view must exist before layers are added (permanent tooltips, circles need it)
+  const map = L.map(div, { zoomSnap: 0.25, zoomDelta: 0.5 }).setView([40.75, -73.98], 13);
+  mapInstance = map;
+  L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+    maxZoom: 19, className: "dark-tiles",
+    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors' }).addTo(map);
+  const bounds = L.latLngBounds([]);
+
+  // geojson features (polygons, buffers, routes)
+  if (v.geojson) {
+    const many = rows.length > 6;
+    rows.forEach(r => {
+      if (!r[v.geojson]) return;
+      const gj = typeof r[v.geojson] === "string" ? JSON.parse(r[v.geojson]) : r[v.geojson];
+      const hl = v.highlight && r[v.highlight];
+      const isLine = gj.type.includes("LineString");
+      const layer = L.geoJSON(gj, { style: {
+        color: hl ? SLOTS[1] : SLOTS[0], weight: isLine ? 4 : 2, opacity: 0.95,
+        fillColor: hl ? SLOTS[1] : SLOTS[0], fillOpacity: hl ? 0.35 : 0.15 } }).addTo(map);
+      const label = String(r[v.label]);
+      layer.bindTooltip(esc(isLine ? label.split(" → ").length + " stops" : label), { permanent: !many && !isLine, direction: "center", opacity: 0.85, className: !many && !isLine ? "poly-label" : "" });
+      bounds.extend(layer.getBounds());
+      if (isLine) gj.coordinates.forEach(([lon, lat], i) =>
+        L.circleMarker([lat, lon], { radius: 5, color: "#0b0f14", weight: 2, fillColor: SLOTS[0], fillOpacity: 1 })
+          .bindTooltip(`${i + 1}. ${esc(label.split(" → ")[i] || "")}`).addTo(map));
+    });
+  }
+
+  // points
+  const center = clickable ? [st.params.lat, st.params.lon] : null;
+  if (v.lon && v.lat) rows.forEach(r => {
+    const ll = [r[v.lat], r[v.lon]];
+    let mk;
+    if (v.color) {
+      const c = SLOTS[cats.indexOf(r[v.color]) % SLOTS.length];
+      mk = L.marker(ll, { icon: L.divIcon({ className: "", iconSize: [20, 20],
+        html: `<div class="cluster-pin" style="width:20px;height:20px;background:${c}">${esc(r[v.color])}</div>` }) });
+    } else {
+      mk = L.circleMarker(ll, { radius: 7, color: "#0b0f14", weight: 2, fillColor: SLOTS[0], fillOpacity: 0.95 });
+    }
+    const extra = ["kind", "meters", "cluster"].filter(k => k in r && r[k] !== null && k !== v.label)
+      .map(k => `<br><span style="color:#8b96a5">${k}</span> ${esc(fmt(r[k]))}`).join("");
+    mk.bindTooltip(`<b>${esc(r[v.label])}</b>${extra}`).addTo(map);
+    if (v.spokes && center) L.polyline([center, ll], { color: SLOTS[0], weight: 1.5, opacity: 0.6, dashArray: "4 4" }).addTo(map);
+    bounds.extend(ll);
+  });
+
+  // search point + radius
+  if (center) {
+    L.circleMarker(center, { radius: 8, color: "#0b0f14", weight: 2, fillColor: SLOTS[1], fillOpacity: 1 })
+      .bindTooltip("search point").addTo(map);
+    bounds.extend(center);
+    if (v.radius && st.params[v.radius]) {
+      L.circle(center, { radius: st.params[v.radius], color: SLOTS[1], weight: 1.5, fillOpacity: 0.06, dashArray: "5 5" }).addTo(map);
+      bounds.extend(L.latLng(center).toBounds(st.params[v.radius] * 2));  // circle.getBounds() needs a rendered map
+    }
+  }
+  if (bounds.isValid()) map.fitBounds(bounds.pad(0.12), { maxZoom: 16 });
+
+  if (clickable) map.on("click", e => {
+    st.params.lon = +e.latlng.lng.toFixed(5); st.params.lat = +e.latlng.lat.toFixed(5);
+    const tab = TABS.find(t => t.id === current.tab), ex = tab.examples.find(x => x.id === current.ex);
+    $('[data-p="lon"]').value = st.params.lon; $('[data-p="lat"]').value = st.params.lat;
+    run(tab, ex);
+  });
+}
+
+// ------------------------------------------------------------------- boot
+(async () => {
+  pollStatus();
+  TABS = await (await fetch("/api/examples")).json();
+  const [t, e] = location.hash.slice(1).split("/");
+  current = { tab: t || null, ex: e || null };
+  render();
+  let rw;
+  addEventListener("resize", () => { clearTimeout(rw); rw = setTimeout(() => {
+    const tab = TABS.find(x => x.id === current.tab), ex = tab.examples.find(x => x.id === current.ex);
+    const st = getEdit(tab, ex); if (st.result && ex.viz?.type !== "map") showResult(ex, st, st.result);
+  }, 200); });
+})();
+</script>
+</body>
+</html>
