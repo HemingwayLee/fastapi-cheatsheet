@@ -1,0 +1,432 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Async race: FastAPI vs Django</title>
+<style>
+  :root {
+    --bg: #0d1117; --panel: #161b22; --panel-2: #1c232d; --border: #2a323d;
+    --text: #e6edf3; --muted: #8b96a5; --faint: #5b6573;
+    --fastapi: #2dd4bf; --django: #f5a524; --fastapi_blocking: #f0607a;
+    --radius: 10px;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+  }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 28px 20px 60px; }
+  h1 { font-size: 24px; margin: 0 0 4px; letter-spacing: -0.01em; }
+  h2 { font-size: 15px; margin: 0; }
+  .sub { color: var(--muted); margin: 0 0 22px; max-width: 760px; }
+  .panel { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 16px 18px; }
+
+  /* controls */
+  .controls { display: grid; grid-template-columns: auto 1fr 1fr auto; gap: 18px 26px; align-items: end; }
+  .field label.cap { display: block; color: var(--muted); font-size: 12px; margin-bottom: 6px; }
+  .field output { font-family: var(--mono); color: var(--text); float: right; }
+  input[type=range] { width: 100%; accent-color: var(--fastapi); }
+  .seg { display: inline-flex; background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; padding: 3px; }
+  .seg button { background: none; border: 0; color: var(--muted); padding: 6px 12px; border-radius: 6px; font: inherit; cursor: pointer; }
+  .seg button.on { background: var(--border); color: var(--text); }
+  .lanes-pick { grid-column: 1 / -1; display: flex; gap: 18px; flex-wrap: wrap; color: var(--muted); }
+  .lanes-pick label { display: inline-flex; gap: 7px; align-items: center; cursor: pointer; }
+  .go {
+    background: var(--fastapi); color: #04211d; border: 0; border-radius: 8px;
+    padding: 10px 22px; font: 600 14px/1 inherit; font-family: inherit; cursor: pointer; min-width: 120px;
+  }
+  .go.stop { background: #e5534b; color: #fff; }
+  .hint { grid-column: 1 / -1; color: var(--muted); font-size: 13px; border-top: 1px solid var(--border); padding-top: 12px; }
+  .hint b { color: var(--text); font-weight: 600; }
+
+  /* verdict */
+  .verdict { margin: 16px 0 0; padding: 14px 18px; border-radius: var(--radius); border: 1px solid var(--border);
+    background: linear-gradient(90deg, rgba(45,212,191,.12), transparent 70%); display: none; }
+  .verdict.show { display: block; }
+  .verdict .big { font-size: 18px; font-weight: 600; }
+  .verdict .small { color: var(--muted); }
+
+  /* lanes */
+  .legend { display: flex; gap: 18px; color: var(--muted); font-size: 12px; margin: 22px 0 8px; flex-wrap: wrap; }
+  .legend i { display: inline-block; width: 18px; height: 9px; border-radius: 2px; vertical-align: middle; margin-right: 6px; }
+  .lane { margin-top: 12px; }
+  .lane.hidden { display: none; }
+  .lane-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; }
+  .chip { font-size: 12px; color: var(--muted); background: var(--panel-2); border: 1px solid var(--border); border-radius: 999px; padding: 1px 9px; }
+  .chip.down { color: #e5534b; }
+  .stats { display: grid; grid-template-columns: repeat(6, 1fr); gap: 8px; margin: 12px 0; }
+  .stat { background: var(--panel-2); border-radius: 8px; padding: 8px 10px; }
+  .stat .k { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .04em; }
+  .stat .v { font: 600 18px/1.3 var(--mono); }
+  canvas { display: block; width: 100%; }
+
+  /* explainer */
+  .explain { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-top: 26px; }
+  .explain h3 { margin: 0 0 6px; font-size: 14px; }
+  .explain p { color: var(--muted); margin: 0 0 10px; }
+  pre { background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;
+    font: 12.5px/1.55 var(--mono); overflow-x: auto; margin: 0; color: #c9d1d9; }
+  pre .c { color: var(--faint); } pre .k { color: #ff7b72; } pre .s { color: #a5d6ff; }
+  .note { grid-column: 1 / -1; }
+  @media (max-width: 800px) {
+    .controls { grid-template-columns: 1fr; } .stats { grid-template-columns: repeat(3, 1fr); } .explain { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>The async race: FastAPI vs Django</h1>
+  <p class="sub">
+    Each backend runs as <b>one process</b> and serves N requests that all arrive at the same moment.
+    Each request calls a slow upstream API (think payment gateway or third-party service).
+    Watch who keeps serving while they wait.
+  </p>
+
+  <div class="panel controls">
+    <div class="field">
+      <label class="cap">Workload</label>
+      <div class="seg" id="mode">
+        <button data-mode="io" class="on">I/O-bound</button>
+        <button data-mode="cpu">CPU-bound</button>
+      </div>
+    </div>
+    <div class="field">
+      <label class="cap" for="n">Concurrent requests <output id="nOut"></output></label>
+      <input id="n" type="range" min="1" max="200" value="20" />
+    </div>
+    <div class="field" id="delayField">
+      <label class="cap" for="delay">Upstream delay per request <output id="delayOut"></output></label>
+      <input id="delay" type="range" min="0.1" max="3" step="0.1" value="1" />
+    </div>
+    <div class="field" id="workField" style="display:none">
+      <label class="cap" for="work">CPU work per request <output id="workOut"></output></label>
+      <input id="work" type="range" min="10" max="500" step="10" value="100" />
+    </div>
+    <div><button class="go" id="go">Start race</button></div>
+
+    <div class="lanes-pick" id="lanePick"></div>
+    <div class="hint" id="hint"></div>
+  </div>
+
+  <div class="verdict" id="verdict"><div class="big" id="vBig"></div><div class="small" id="vSmall"></div></div>
+
+  <div class="legend">
+    <span><i style="background:repeating-linear-gradient(135deg,#5b6573 0 3px,#3a424d 3px 6px)"></i>in flight (no answer yet)</span>
+    <span><i style="background:rgba(139,150,165,.28)"></i>queued: waiting for the server to pick it up</span>
+    <span><i style="background:#8b96a5"></i>being served</span>
+    <span><i style="background:#e5534b"></i>error</span>
+    <span>· one row per request, sorted by finish time · shared time axis</span>
+  </div>
+  <div id="lanes"></div>
+
+  <div class="explain">
+    <div class="panel">
+      <h3 style="color:var(--fastapi)">FastAPI: <code>async def</code> + <code>await</code></h3>
+      <p>While a request waits on the upstream, <code>await</code> hands control back to the event loop, which starts the next request. All N waits overlap.</p>
+<pre><span class="k">@app.get</span>(<span class="s">"/api/io"</span>)
+<span class="k">async def</span> io_bound(request: Request, delay: float = 1.0):
+    r = <span class="k">await</span> client.get(<span class="s">"/slow"</span>, params={<span class="s">"delay"</span>: delay})
+    <span class="c"># ↑ the event loop serves other requests meanwhile</span>
+    <span class="k">return</span> {...}</pre>
+    </div>
+    <div class="panel">
+      <h3 style="color:var(--django)">Django: sync view on gunicorn (WSGI)</h3>
+      <p>A sync worker handles one request at a time. While it waits, it is blocked; every other request sits in the socket queue. Total time grows by about N × delay ÷ workers.</p>
+<pre><span class="k">def</span> io_bound(request):
+    r = requests.get(<span class="s">f"{UPSTREAM}/slow"</span>, params={<span class="s">"delay"</span>: delay})
+    <span class="c"># ↑ this worker can do nothing else until it returns</span>
+    <span class="k">return</span> JsonResponse({...})</pre>
+    </div>
+    <div class="panel note">
+      <h3 style="color:var(--fastapi_blocking)">The trap: blocking code inside <code>async def</code></h3>
+      <p>Async only helps if every wait is awaited. Calling <code>requests.get</code> (or <code>time.sleep</code>, or a sync DB driver) inside <code>async def</code> freezes the whole event loop, so FastAPI serves one request at a time and does no better than Django. Use an async client, or declare the route with plain <code>def</code> so FastAPI runs it in a threadpool.
+      Switch to <b>CPU-bound</b> to see the other limit: when there is nothing to wait on, async has nothing to overlap, and every lane takes about N × work. For CPU-bound work, scale with processes.</p>
+    </div>
+  </div>
+</div>
+
+<script>
+const LANES = {
+  fastapi:          { label: "FastAPI",                          sub: "async def + httpx",             color: "#2dd4bf", on: true },
+  django:           { label: "Django",                           sub: "sync view, gunicorn",           color: "#f5a524", on: true },
+  fastapi_blocking: { label: "FastAPI (blocking mistake)",       sub: "requests.get inside async def", color: "#f0607a", on: false },
+};
+const $ = (id) => document.getElementById(id);
+const dpr = () => window.devicePixelRatio || 1;
+let mode = "io", info = {}, state = null, ws = null;
+
+// ---------- controls ----------
+const fmtS = (s) => s == null || !isFinite(s) ? "–" : s < 10 ? s.toFixed(2) + " s" : s.toFixed(1) + " s";
+function syncOutputs() {
+  $("nOut").textContent = $("n").value;
+  $("delayOut").textContent = (+$("delay").value).toFixed(1) + " s";
+  $("workOut").textContent = $("work").value + " ms";
+  $("delayField").style.display = mode === "io" ? "" : "none";
+  $("workField").style.display = mode === "cpu" ? "" : "none";
+  renderHint();
+}
+["n", "delay", "work"].forEach((id) => $(id).addEventListener("input", syncOutputs));
+$("mode").addEventListener("click", (e) => {
+  const b = e.target.closest("button"); if (!b || state?.running) return;
+  mode = b.dataset.mode;
+  document.querySelectorAll("#mode button").forEach((x) => x.classList.toggle("on", x === b));
+  syncOutputs();
+});
+
+function slotsOf(name) {
+  if (name === "django") return info.django?.slots || 1;
+  return 1; // a single event loop / single process for CPU work and for blocking calls
+}
+function expected(name) {
+  const n = +$("n").value;
+  if (mode === "cpu") return Math.ceil(n / slotsOf(name)) * +$("work").value / 1000;
+  const d = +$("delay").value;
+  if (name === "fastapi") return d;
+  return Math.ceil(n / slotsOf(name)) * d;
+}
+function renderHint() {
+  const parts = Object.keys(LANES).filter((k) => LANES[k].on)
+    .map((k) => `<b style="color:${LANES[k].color}">${LANES[k].label}</b> ≈ ${fmtS(expected(k))}`);
+  const why = mode === "io"
+    ? "I/O-bound: each request mostly waits on the network. Async can overlap the waits."
+    : "CPU-bound: each request keeps the CPU busy. There's nothing to await, so async can't overlap anything.";
+  $("hint").innerHTML = `${why}<br>Expected total: ${parts.join(" &nbsp;·&nbsp; ")}`;
+}
+
+// lane picker + lane cards
+for (const [k, l] of Object.entries(LANES)) {
+  const lab = document.createElement("label");
+  lab.innerHTML = `<input type="checkbox" ${l.on ? "checked" : ""}/> <span class="dot" style="background:${l.color}"></span>${l.label} <span style="color:var(--faint)">${l.sub}</span>`;
+  lab.querySelector("input").addEventListener("change", (e) => {
+    l.on = e.target.checked; $("lane-" + k).classList.toggle("hidden", !l.on); renderHint();
+  });
+  $("lanePick").appendChild(lab);
+
+  const card = document.createElement("div");
+  card.className = "panel lane" + (l.on ? "" : " hidden");
+  card.id = "lane-" + k;
+  card.innerHTML = `
+    <div class="lane-head">
+      <span class="dot" style="background:${l.color}"></span><h2>${l.label}</h2>
+      <span class="chip" id="chip-${k}">connecting…</span>
+    </div>
+    <div class="stats">
+      ${["Done", "Total time", "Throughput", "Avg latency", "p95 latency", "Max queued"].map((t, i) =>
+        `<div class="stat"><div class="k">${t}</div><div class="v" id="s-${k}-${i}">–</div></div>`).join("")}
+    </div>
+    <canvas id="cv-${k}"></canvas>`;
+  $("lanes").appendChild(card);
+}
+
+async function loadInfo() {
+  try { info = await (await fetch("/api/info")).json(); } catch { info = {}; }
+  for (const k of Object.keys(LANES)) {
+    const c = $("chip-" + k), i = info[k];
+    if (!i?.up) { c.textContent = "offline"; c.classList.add("down"); continue; }
+    c.classList.remove("down");
+    c.textContent = `${i.server} · ${i.processes} process · ${k === "fastapi_blocking" ? "event loop blocked on every call" : i.concurrency}`;
+  }
+  renderHint();
+}
+
+// ---------- race ----------
+$("go").addEventListener("click", () => (state?.running ? stopRace() : startRace()));
+
+function startRace() {
+  const lanes = Object.keys(LANES).filter((k) => LANES[k].on);
+  if (!lanes.length) return;
+  $("verdict").classList.remove("show");
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  ws = new WebSocket(`${proto}://${location.host}/ws/race`);
+  ws.onopen = () => ws.send(JSON.stringify({
+    n: +$("n").value, mode, delay: +$("delay").value, work_ms: +$("work").value, lanes,
+  }));
+  ws.onmessage = (ev) => onMsg(JSON.parse(ev.data));
+  ws.onclose = () => { if (state?.running) finish(true); };
+  setButton(true);
+}
+function stopRace() { ws?.close(); finish(true); }
+function setButton(running) {
+  $("go").textContent = running ? "Stop" : "Start race";
+  $("go").classList.toggle("stop", running);
+}
+
+function onMsg(m) {
+  if (m.type === "start") {
+    state = { running: true, t0: m.t0, n: m.n, mode: m.mode, params: m.params, startedAt: performance.now(), lanes: {} };
+    for (const k of m.lanes) state.lanes[k] = { rows: [], elapsed: null };
+    for (const k of Object.keys(LANES)) clearStats(k);
+    requestAnimationFrame(tick);
+  } else if (m.type === "req") {
+    const L = state.lanes[m.lane];
+    const sent = m.sent - state.t0, recv = m.recv - state.t0;
+    let s = m.srv_start != null ? m.srv_start - state.t0 : sent;
+    let e = m.srv_end != null ? m.srv_end - state.t0 : recv;
+    s = Math.min(Math.max(s, sent), recv); e = Math.min(Math.max(e, s), recv);
+    L.rows.push({ sent, s, e, recv, ok: m.ok });
+  } else if (m.type === "lane_done") {
+    state.lanes[m.lane].elapsed = m.elapsed;
+  } else if (m.type === "done") {
+    finish(false);
+  }
+}
+
+function finish(aborted) {
+  if (!state) { setButton(false); return; }
+  state.running = false; state.aborted = aborted;
+  state.endRel = (performance.now() - state.startedAt) / 1000;
+  setButton(false);
+  draw();
+  if (!aborted) showVerdict();
+}
+
+function nowRel() {
+  if (!state) return 0;
+  return state.running ? (performance.now() - state.startedAt) / 1000 : state.endRel;
+}
+
+// ---------- stats ----------
+function clearStats(k) { for (let i = 0; i < 6; i++) $(`s-${k}-${i}`).textContent = "–"; }
+function pct(arr, p) {
+  if (!arr.length) return null;
+  const a = [...arr].sort((x, y) => x - y);
+  return a[Math.min(a.length - 1, Math.floor(p * a.length))];
+}
+function laneStats(L) {
+  const lat = L.rows.map((r) => r.recv - r.sent);
+  const queued = L.rows.map((r) => r.s - r.sent);
+  const total = L.elapsed ?? (L.rows.length === state.n ? Math.max(...L.rows.map((r) => r.recv)) : null);
+  const t = total ?? nowRel();
+  return {
+    done: L.rows.length, total,
+    rps: t > 0 ? L.rows.length / t : 0,
+    avg: lat.length ? lat.reduce((a, b) => a + b, 0) / lat.length : null,
+    p95: pct(lat, 0.95),
+    maxQ: queued.length ? Math.max(...queued) : null,
+  };
+}
+function renderStats(k) {
+  const st = laneStats(state.lanes[k]);
+  const vals = [
+    `${st.done}/${state.n}`,
+    st.total != null ? fmtS(st.total) : fmtS(nowRel()) + "…",
+    st.rps.toFixed(1) + " /s",
+    fmtS(st.avg), fmtS(st.p95), fmtS(st.maxQ),
+  ];
+  vals.forEach((v, i) => ($(`s-${k}-${i}`).textContent = v));
+}
+
+// ---------- timeline ----------
+function niceStep(range, target = 8) {
+  const raw = range / target, mag = Math.pow(10, Math.floor(Math.log10(raw)));
+  const n = raw / mag;
+  return (n < 1.5 ? 1 : n < 3 ? 2 : n < 7 ? 5 : 10) * mag;
+}
+function rowGeom(n) {
+  if (n <= 25) return [12, 3];
+  if (n <= 60) return [6, 2];
+  if (n <= 120) return [3, 1];
+  return [2, 0];
+}
+let hatch = null;
+function hatchPattern(ctx) {
+  if (hatch) return hatch;
+  const c = document.createElement("canvas"); c.width = c.height = 8;
+  const g = c.getContext("2d");
+  g.fillStyle = "#3a424d"; g.fillRect(0, 0, 8, 8);
+  g.strokeStyle = "#5b6573"; g.lineWidth = 2;
+  g.beginPath(); g.moveTo(-2, 10); g.lineTo(10, -2); g.moveTo(6, 10); g.lineTo(10, 6); g.moveTo(-2, 2); g.lineTo(2, -2); g.stroke();
+  return (hatch = ctx.createPattern(c, "repeat"));
+}
+
+function draw() {
+  if (!state) return;
+  const now = nowRel();
+  let tMax = Math.max(0.5, now);
+  for (const L of Object.values(state.lanes)) for (const r of L.rows) tMax = Math.max(tMax, r.recv);
+  tMax *= 1.04;
+
+  const [rowH, gap] = rowGeom(state.n);
+  for (const [k, L] of Object.entries(state.lanes)) {
+    const cv = $("cv-" + k), ctx = cv.getContext("2d");
+    const W = cv.clientWidth, padL = 6, padR = 10, axisH = 22;
+    const H = state.n * (rowH + gap) + axisH + 4;
+    if (cv.width !== Math.round(W * dpr()) || cv.height !== Math.round(H * dpr())) {
+      cv.width = Math.round(W * dpr()); cv.height = Math.round(H * dpr()); cv.style.height = H + "px"; hatch = null;
+    }
+    ctx.setTransform(dpr(), 0, 0, dpr(), 0, 0);
+    ctx.clearRect(0, 0, W, H);
+    const x = (t) => padL + (t / tMax) * (W - padL - padR);
+    const color = LANES[k].color;
+
+    // grid + axis
+    const step = niceStep(tMax);
+    ctx.font = "11px ui-monospace, Menlo, monospace"; ctx.fillStyle = "#5b6573"; ctx.textAlign = "center";
+    for (let t = 0; t <= tMax; t += step) {
+      ctx.fillStyle = "rgba(255,255,255,0.05)"; ctx.fillRect(Math.round(x(t)), 0, 1, H - axisH);
+      ctx.fillStyle = "#5b6573"; ctx.fillText((step < 1 ? t.toFixed(1) : Math.round(t)) + "s", x(t), H - 6);
+    }
+
+    // finished rows, in finish order -> staircase
+    const rows = [...L.rows].sort((a, b) => a.recv - b.recv);
+    rows.forEach((r, i) => {
+      const y = i * (rowH + gap);
+      if (!r.ok) { ctx.fillStyle = "#e5534b"; ctx.fillRect(x(r.sent), y, Math.max(1, x(r.recv) - x(r.sent)), rowH); return; }
+      ctx.fillStyle = hexA(color, 0.22); ctx.fillRect(x(r.sent), y, Math.max(0, x(r.s) - x(r.sent)), rowH);
+      ctx.fillStyle = color; ctx.fillRect(x(r.s), y, Math.max(1.5, x(r.recv) - x(r.s)), rowH);
+    });
+    // in-flight rows
+    if (state.running) {
+      ctx.fillStyle = hatchPattern(ctx);
+      for (let i = rows.length; i < state.n; i++) ctx.fillRect(x(0), i * (rowH + gap), Math.max(1, x(now) - x(0)), rowH);
+    }
+    // finish line
+    if (L.elapsed != null) {
+      ctx.fillStyle = "#e6edf3"; ctx.fillRect(Math.round(x(L.elapsed)), 0, 1, H - axisH);
+      ctx.textAlign = x(L.elapsed) > W - 70 ? "right" : "left";
+      ctx.fillText(" " + fmtS(L.elapsed) + " ", x(L.elapsed), 11);
+    }
+    renderStats(k);
+  }
+}
+function hexA(hex, a) {
+  const n = parseInt(hex.slice(1), 16);
+  return `rgba(${n >> 16},${(n >> 8) & 255},${n & 255},${a})`;
+}
+function tick() { draw(); if (state?.running) requestAnimationFrame(tick); }
+window.addEventListener("resize", draw);
+
+// ---------- verdict ----------
+function showVerdict() {
+  const res = Object.entries(state.lanes).filter(([, L]) => L.elapsed != null)
+    .map(([k, L]) => ({ k, t: L.elapsed })).sort((a, b) => a.t - b.t);
+  if (!res.length) return;
+  const name = (k) => `<span style="color:${LANES[k].color}">${LANES[k].label}</span>`;
+  const best = res[0], worst = res[res.length - 1], ratio = worst.t / best.t;
+  let big, small;
+  if (res.length === 1) {
+    big = `${name(best.k)} served ${state.n} requests in ${fmtS(best.t)}.`; small = "Enable another lane to compare.";
+  } else if (ratio < 1.3) {
+    big = `A tie: every lane took about ${fmtS(best.t)}.`;
+    small = state.mode === "cpu"
+      ? "CPU-bound work keeps the event loop busy too. Async lets you overlap waiting, not computing. Scale CPU work with processes."
+      : "With this few requests, there isn't much waiting to overlap. Raise the request count.";
+  } else {
+    big = `${name(best.k)} served ${state.n} requests in ${fmtS(best.t)}. ${name(worst.k)} took ${fmtS(worst.t)}, which is ${ratio.toFixed(1)}× slower.`;
+    small = state.mode === "io"
+      ? `Same work, same single process. The difference: while ${LANES[best.k].label} waits on the upstream, it keeps accepting and serving other requests.`
+      : "Each lane ran CPU-bound work, so the lanes differ only in how many processes or threads they had.";
+  }
+  $("vBig").innerHTML = big; $("vSmall").textContent = small;
+  $("verdict").classList.add("show");
+}
+
+syncOutputs();
+loadInfo();
+setInterval(loadInfo, 10000);
+</script>
+</body>
+</html>

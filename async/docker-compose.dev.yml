@@ -1,0 +1,75 @@
+# Dev stack for the async race demo.
+#   docker compose -f docker-compose.dev.yml up --build
+# Then open http://localhost:8080
+#
+# Fairness: both backends get ONE process. Change GUNICORN_WORKERS /
+# GUNICORN_THREADS on django-app to give Django more parallelism.
+
+x-fastapi-app: &fastapi-app
+  build: ./fastapi_app
+  command: uvicorn main:app --host 0.0.0.0 --port 8000 --reload --no-access-log
+  volumes:
+    - ./fastapi_app:/app
+  environment:
+    UPSTREAM_URL: http://slow-api:8000
+  depends_on:
+    - slow-api
+
+services:
+  # Fake slow third-party API. Async, so it never becomes the bottleneck.
+  slow-api:
+    build: ./slow_api
+    command: uvicorn main:app --host 0.0.0.0 --port 8000 --reload --no-access-log
+    volumes:
+      - ./slow_api:/app
+    ports:
+      - "8003:8000"
+
+  # Webapp 1: FastAPI (ASGI, uvicorn, one process, async def + httpx)
+  fastapi-app:
+    <<: *fastapi-app
+    ports:
+      - "8001:8000"
+
+  # Same FastAPI code, separate process, used for the "blocking call inside
+  # async def" lane. It needs its own process: a blocked event loop would
+  # freeze the fastapi-app lane too if they shared one.
+  fastapi-blocking:
+    <<: *fastapi-app
+    ports:
+      - "8004:8000"
+
+  # Webapp 2: Django (WSGI, gunicorn sync worker, requests)
+  django-app:
+    build: ./django_app
+    command: >
+      sh -c "gunicorn config.wsgi:application --bind 0.0.0.0:8000
+             --workers $$GUNICORN_WORKERS --threads $$GUNICORN_THREADS
+             --backlog 2048 --timeout 120 --reload"
+    volumes:
+      - ./django_app:/app
+    environment:
+      UPSTREAM_URL: http://slow-api:8000
+      GUNICORN_WORKERS: "1"
+      GUNICORN_THREADS: "1"
+    ports:
+      - "8002:8000"
+    depends_on:
+      - slow-api
+
+  # GUI + load generator for the race
+  dashboard:
+    build: ./dashboard
+    command: uvicorn main:app --host 0.0.0.0 --port 8000 --reload --no-access-log
+    volumes:
+      - ./dashboard:/app
+    environment:
+      FASTAPI_URL: http://fastapi-app:8000
+      FASTAPI_BLOCKING_URL: http://fastapi-blocking:8000
+      DJANGO_URL: http://django-app:8000
+    ports:
+      - "8080:8000"
+    depends_on:
+      - fastapi-app
+      - fastapi-blocking
+      - django-app
